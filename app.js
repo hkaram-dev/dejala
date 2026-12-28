@@ -41,7 +41,13 @@ const getTrips = () => tx('trips', 'readonly', x => x.objectStore('trips').getAl
 const getTrip = id => tx('trips', 'readonly', x => x.objectStore('trips').get(id));
 const putTrip = v => tx('trips', 'readwrite', x => x.objectStore('trips').put(v));
 const getPhoto = id => tx('photos', 'readonly', x => x.objectStore('photos').get(id));
-const getPhotos = async id => (await tx('photos', 'readonly', x => x.objectStore('photos').index('trip').getAll(id))).sort((a, b) => a.at - b.at);
+// Sorted by time, with each close-up right after the damage photo it belongs to (p.of).
+const getPhotos = async id => {
+  const ps = await tx('photos', 'readonly', x => x.objectStore('photos').index('trip').getAll(id)), ids = new Map(ps.map(p => [p.id, p]));
+  for (const p of ps) Object.defineProperty(p, 'parent', { value: ids.get(p.of) }); // not enumerable, so never saved
+  return ps.sort((a, b) => (a.parent || a).at - (b.parent || b).at || a.at - b.at);
+};
+let resume = null; // guided camera to return to after a damage photo
 // Any change to the evidence makes the previously sent report out of date.
 const change = (tripId, phase, fn) => tx(['trips', 'photos'], 'readwrite', x => {
   fn(x.objectStore('photos'));
@@ -120,6 +126,7 @@ async function form(id, next) {
 }
 
 async function tripView(id, ph) {
+  resume = null;
   const v = await getTrip(id); if (!v) return go('#/');
   const ps = await getPhotos(id), has = p => ps.some(x => x.phase === p);
   ph ||= v.pickup.sentAt || has('return') ? 'return' : 'pickup';
@@ -138,7 +145,7 @@ async function tripView(id, ph) {
     ${cur.length ? `<a class="btn ${n === S.length && !v[ph].sentAt ? 'pri' : ''}" href="#/t/${id}/send/${ph}">${t('prepare')}</a>` : `<p class="mut">${t('needPhotos')}</p>`}
     ${has('pickup') && has('return') ? `<a class="btn" href="#/t/${id}/compare">${t('compare')}</a>` : ''}
     <div class="grid">${S.map(s => `<a class="th" href="${link(s.id)}">${by.has(s.id) ? `<img src="${url(by.get(s.id).blob)}" alt="">` : `<span class="ph">+</span>`}${esc(s[lang][0])}</a>`).join('')}
-    ${cur.filter(p => p.step === 'extra').map(p => `<a class="th" href="#/t/${id}/p/${p.id}"><img src="${url(p.blob)}" alt="">${esc(p.note || t('extra'))}</a>`).join('')}</div>
+    ${cur.filter(p => p.step === 'extra').map(p => `<a class="th" href="#/t/${id}/p/${p.id}"><img src="${url(p.blob)}" alt="">${esc(p.of ? t('close') : p.note || t('extra'))}</a>`).join('')}</div>
     <button class="lnk bad" id="del">${t('delTrip')}</button></div>`;
   for (const k of ['odo', 'fuel']) $('#' + k).onchange = async e => {
     try { const w = await getTrip(id); w[ph][k] = e.target.value.trim(); w[ph].sentAt = null; await putTrip(w); } catch (x) { fail(x); }
@@ -148,16 +155,20 @@ async function tripView(id, ph) {
 
 async function photoView(id, pid) {
   const p = await getPhoto(pid); if (!p) return go(`#/t/${id}`);
-  const back = `#/t/${id}/${p.phase}`;
-  app.innerHTML = `${topBar(back)}<div class="stack"><h1>${esc(stepName(p.step))}</h1><img class="full" src="${url(p.blob)}" alt="${esc(stepName(p.step))}">
+  const all = await getPhotos(id), closeUps = all.filter(q => q.of === pid), title = p.of ? t('close') : stepName(p.step);
+  const back = p.of ? `#/t/${id}/p/${p.of}` : `#/t/${id}/${p.phase}`;
+  app.innerHTML = `${topBar(back)}<div class="stack"><h1>${esc(title)}</h1><img class="full" src="${url(p.blob)}" alt="${esc(stepName(p.step))}">
     <p class="mut">${t('taken')} ${esc(fmtTz(p, lang))}<br>${p.lat != null ? `${t('gps')} ${p.lat.toFixed(5)}, ${p.lng.toFixed(5)} (±${Math.round(p.acc)} m)` : t('noGps')}</p>
     <label>${t('note')}<textarea id="note" placeholder="${esc(t('notePh'))}">${esc(p.note)}</textarea></label>
-    <button class="btn pri" id="keep">${t('keep')}</button>${p.step === 'extra' ? '' : `<a class="btn" href="#/t/${id}/cam/${p.phase}/${p.step}">${t('retake')}</a>`}
+    ${p.step === 'extra' && !p.of ? `<section class="card stack"><div class="tight"><h2>${t('closeUps')}</h2><p class="mut">${t('closeHint')}</p></div>
+      ${closeUps.length ? `<div class="grid">${closeUps.map(q => `<a class="th" href="#/t/${id}/p/${q.id}"><img src="${url(q.blob)}" alt="${t('close')}"></a>`).join('')}</div>` : ''}
+      <a class="btn ${closeUps.length ? '' : 'pri'}" href="#/t/${id}/cam/${p.phase}/extra/${pid}">${t(closeUps.length ? 'closeMore' : 'closeTake')}</a></section>` : ''}
+    <button class="btn ${p.step === 'extra' && !p.of && !closeUps.length ? '' : 'pri'}" id="keep">${t('keep')}</button>${p.step === 'extra' ? '' : `<a class="btn" href="#/t/${id}/cam/${p.phase}/${p.step}">${t('retake')}</a>`}
     <button class="lnk bad" id="del">${t('del')}</button></div>`;
   const save = async () => { const note = $('#note')?.value.trim(); if (note !== undefined && note !== p.note) { p.note = note; await change(id, p.phase, s => s.put(p)); } };
   $('#note').onchange = () => save().catch(fail);
-  $('#keep').onclick = async () => { try { await save(); P ? P.back(back) : history.length > 1 ? history.back() : go(back); } catch (x) { fail(x); } };
-  $('#del').onclick = async () => { if (await ask(t('delPhotoQ'))) try { await change(id, p.phase, s => s.delete(pid)); go(back); } catch (x) { fail(x); } };
+  $('#keep').onclick = async () => { try { await save(); go(!p.of && p.step === 'extra' && resume || back); } catch (x) { fail(x); } };
+  $('#del').onclick = async () => { if (await ask(t('delPhotoQ'))) try { await change(id, p.phase, s => { s.delete(pid); closeUps.forEach(q => { q.of = null; s.put(q); }); }); go(back); } catch (x) { fail(x); } };
 }
 
 async function compare(id) {
@@ -197,14 +208,14 @@ function measure(src, w, h) {
   return { light: light / g.length, sharp: v[3] };
 }
 const problem = m => m.light < LIMITS.dark ? 'dark' : m.sharp < LIMITS.sharp ? 'blurry' : null;
-async function camera(id, ph, startStep) {
+async function camera(id, ph, startStep, closeOf) {
   const v = await getTrip(id); if (!v || !v[ph]) return go('#/');
   const one = STEPS.find(s => s.opt && s.id === startStep), S = one ? [one] : stepsFor(ph), ps = await getPhotos(id);
   const taken = new Map(ps.filter(p => p.phase === ph && p.step !== 'extra').map(p => [p.step, p]));
   const before = new Map(ps.filter(p => p.phase === 'pickup').map(p => [p.step, p]));
   let i = startStep ? S.findIndex(s => s.id === startStep) : S.findIndex(s => !taken.has(s.id));
   let extra = i < 0, ghost = false, busy = false, stream = null, pos = null, dead = false;
-  if (extra) { i = S.length - 1; toast(t('allDone')); }
+  if (extra) { i = S.length - 1; if (startStep !== 'extra') toast(t('allDone')); }
   app.innerHTML = `<div class="cam"><div class="hd"><span id="mini"></span><div><h1 id="ti"></h1><p id="tip"></p></div><span class="cnt" id="cnt"></span></div>
     <div class="stage"><video playsinline muted autoplay></video><img class="gh" id="gh" alt="" hidden><svg class="fr" id="frame" viewBox="0 0 200 150" aria-hidden="true"></svg><div class="fl" id="fl"></div>
       <div class="fb" id="fb" hidden><p>${t('noCam')}</p><label class="btn pri filebtn">${t('openCam')}<input type="file" id="file" accept="image/*" capture="environment"></label><label class="btn filebtn">${t('choose')}<input type="file" id="file2" accept="image/*"></label><button class="lnk" id="retry" style="justify-content:center;color:#8fc0ff">${t('retry')}</button></div></div>
@@ -215,7 +226,8 @@ async function camera(id, ph, startStep) {
   const draw = () => {
     const s = S[i], b = !extra && ph === 'return' && before.get(s.id);
     $('#mini').innerHTML = plan(new Set(taken.keys()), extra ? null : s.id);
-    $('#ti').textContent = extra ? t('extra') : s[lang][0]; $('#tip').textContent = extra ? t('extraTip') : s[lang][1];
+    $('#ti').textContent = extra ? t(closeOf ? 'close' : 'extra') : s[lang][0]; $('#tip').textContent = extra ? t(closeOf ? 'closeTip' : 'extraTip') : s[lang][1];
+    $('#dmg').hidden = !!closeOf;
     $('#cnt').textContent = extra ? '' : `${i + 1}/${S.length}`;
     $('#frame').innerHTML = extra ? SHAPES.box : outline(v, s); $('#dmg').setAttribute('aria-pressed', extra);
     $('#ghb').hidden = !b; $('#ghb').setAttribute('aria-pressed', ghost); $('#gh').hidden = !b || !ghost; $('#frame').style.display = b && ghost ? 'none' : '';
@@ -236,20 +248,22 @@ async function camera(id, ph, startStep) {
       const sum = new Uint8Array(await crypto.subtle.digest('SHA-256', await j.blob.arrayBuffer()));
       const p = { id: crypto.randomUUID(), tripId: id, phase: ph, step, note: '', at, tz: -new Date(at).getTimezoneOffset(), source, hash: [...sum].map(x => x.toString(16).padStart(2, '0')).join(''), ...j };
       if (pos && at - pos.timestamp < 300000) Object.assign(p, { lat: pos.coords.latitude, lng: pos.coords.longitude, acc: pos.coords.accuracy });
+      if (closeOf) p.of = closeOf;
       const old = step !== 'extra' && taken.get(step);
       if (old) p.note = old.note;
       await change(id, ph, s => { if (old) s.delete(old.id); s.put(p); });
       if (dead) return;
       const f = $('#fl'); f.classList.remove('on'); void f.offsetWidth; f.classList.add('on');
-      if (step === 'extra') return go(`#/t/${id}/p/${p.id}`);
+      if (closeOf) return go(`#/t/${id}/p/${closeOf}`);
+      if (step === 'extra') { resume = S.some(s => !taken.has(s.id)) ? `#/t/${id}/cam/${ph}` : null; return go(`#/t/${id}/p/${p.id}`); }
       taken.set(step, p);
       if (startStep) return go(`#/t/${id}/${ph}`);
       next();
     } catch (x) { fail(x); } finally { busy = false; if (!dead) $('#shut').disabled = false; }
   };
   $('#shut').onclick = () => { if (!$('#fb').hidden) $('#file').click(); else if (video.videoWidth) shoot(video, video.videoWidth, video.videoHeight, 'live'); };
-  $('#skip').onclick = () => { if (extra && !startStep && S.some(s => !taken.has(s.id))) { extra = false; draw(); } else extra || startStep ? go(`#/t/${id}/${ph}`) : next(); };
-  $('#fin').onclick = () => go(`#/t/${id}/${ph}`);
+  $('#skip').onclick = () => { if (closeOf) go(`#/t/${id}/p/${closeOf}`); else if (extra && !startStep && S.some(s => !taken.has(s.id))) { extra = false; draw(); } else extra || startStep ? go(`#/t/${id}/${ph}`) : next(); };
+  $('#fin').onclick = () => go(closeOf ? `#/t/${id}/p/${closeOf}` : `#/t/${id}/${ph}`);
   $('#dmg').onclick = () => { extra = !extra; draw(); };
   $('#ghb').onclick = () => { ghost = !ghost; draw(); };
   $('#retry').onclick = () => open(true);
@@ -288,7 +302,7 @@ const loadPdf = () => window.jspdf ? Promise.resolve() : new Promise((ok, no) =>
 // The built-in PDF font covers Western European characters only.
 const safe = s => String(s ?? '').replace(/[\u202f\u2009\u2007]/g, ' ').replace(/[^\n\x20-\x7e\xa0-\xff\u20ac\u2018\u2019\u201c\u201d\u2026\u2013\u2014\u0152\u0153]/g, '?');
 const reading = (v, p) => p.step !== 'dash' ? '' : [v[p.phase].odo && `${v[p.phase].odo} km`, v[p.phase].fuel].filter(Boolean).join(', ');
-const labelled = (p, l, v) => { const x = [v && reading(v, p), p.note].filter(Boolean).join(', '); return stepName(p.step, l) + (x ? ` : ${x}` : ''); };
+const labelled = (p, l, v) => { const x = [v && reading(v, p), p.note || p.parent?.note].filter(Boolean).join(', '); return (p.of ? t('close', l) : stepName(p.step, l)) + (x ? ` : ${x}` : ''); };
 async function buildPdf(v, ph, all) {
   await loadPdf();
   const l = v.reportLang, T = k => t(k, l), doc = new jspdf.jsPDF({ unit:'mm', format:'a4', compress:true });
@@ -303,14 +317,14 @@ async function buildPdf(v, ph, all) {
   const pic = async (p, x, y0, w, h) => { const k = Math.min(w / p.w, h / p.h); doc.addImage(await small(p), 'JPEG', x, y0, p.w * k, p.h * k); return p.h * k; };
 
   const cur = all.filter(p => p.phase === ph), order = [...stepsFor(ph, true).map(s => s.id), 'extra'];
-  const sorted = [...cur].sort((a, b) => order.indexOf(a.step) - order.indexOf(b.step) || a.at - b.at);
+  const sorted = [...cur].sort((a, b) => order.indexOf(a.step) - order.indexOf(b.step));
   text(T('r_title_' + ph), 20, { bold:true }); y += 3;
   const now = Date.now();
   for (const [k, val] of [['agency', v.agency], ['plate', v.plate], ['car', v.car], ['contract', v.contract], ['name', v.name], ['odo', v[ph].odo && `${v[ph].odo} km`], ['fuel', v[ph].fuel], ['r_generated', fmtTz({ at: now, tz: -new Date(now).getTimezoneOffset() }, l)]]) {
     if (!val) continue; need(6); const y0 = y; text(T(k), 10, { mut:true, w:50 }); const y1 = y; y = y0; text(val, 10, { bold:true, x:M + 55, w:W - 55 }); y = Math.max(y, y1) + 1.2;
   }
   y += 4; text(T('r_reserves'), 13, { bold:true }); y += 1;
-  const notes = sorted.filter(p => p.note || p.step === 'extra');
+  const notes = sorted.filter(p => p.note || p.step === 'extra' && !p.of);
   if (notes.length) notes.forEach(p => text(`- ${labelled(p, l, 0)}`)); else text(T('r_noreserves'));
   const miss = stepsFor(ph).filter(s => !cur.some(p => p.step === s.id));
   if (miss.length) { y += 3; text(`${T('r_missing')} : ${miss.map(s => s[l][0]).join(', ')}`, 9, { mut:true }); }
@@ -404,12 +418,12 @@ for (const e of ['online', 'offline']) addEventListener(e, () => { const o = $('
 async function route() {
   viewId++; stopCam?.(); stopCam = null;
   const old = urls; urls = []; document.documentElement.lang = lang;
-  const [a, id, b, c, d] = (P ? P.hash() : location.hash).slice(2).split('/');
+  const [a, id, b, c, d, e] = (P ? P.hash() : location.hash).slice(2).split('/');
   try {
     if (a === 'new') await form();
     else if (a !== 't') await home();
     else if (b === 'edit') await form(id, c);
-    else if (b === 'cam') await camera(id, c, d);
+    else if (b === 'cam') await camera(id, c, d, e);
     else if (b === 'p') await photoView(id, c);
     else if (b === 'send') await sendView(id, c);
     else if (b === 'compare') await compare(id);

@@ -1,5 +1,5 @@
 // Bump VERSION whenever any file changes, so installed phones pick up the update.
-const VERSION = 'dejala-6';
+const VERSION = 'dejala-7';
 const FILES = ['./', 'index.html', 'style.css', 'i18n.js', 'cars.js', 'app.js', 'manifest.webmanifest',
   'vendor/jspdf.umd.min.js', 'icons/icon.svg', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', e => e.waitUntil(
